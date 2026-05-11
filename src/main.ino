@@ -67,6 +67,7 @@
 
 #define TCP_PORT       7777
 #define UDP_PORT       7777   // same port number, separate UDP socket
+#define TCP_CLIENT_IDLE_TIMEOUT_MS 120000UL
 #define NUM_LEDS       30
 #define DATA_PIN       D4
 #define LED_TYPE       WS2812B
@@ -138,10 +139,12 @@ LedState ledState[NUM_LEDS];
 
 WiFiServer server(TCP_PORT);
 WiFiClient client;
-String     recvBuf;
+char       recvBuf[MAX_RECV_BUF + 1];
+size_t     recvLen     = 0;
 int        braceDepth  = 0;   // counts { / } to detect complete JSON objects
 bool       inString    = false; // true while inside a JSON string literal
 bool       escapeNext  = false; // true after a backslash inside a string
+uint32_t   lastClientActivityMs = 0;
 
 WiFiUDP    udp;
 bool       udpActive     = false; // true while processing a UDP datagram
@@ -152,12 +155,15 @@ uint16_t   udpRemotePort = 0;     // sender port for current UDP datagram
 void  processJson(const String& json);
 void  processText(const String& line);
 void  processUdp();
+void  processTcp();
 void  applySequences(LedState& ls, JsonObject seqs);
 void  rebuildPlaylist(int ledIdx, bool restart);
 void  appendSeq(LedState& ls, const String& seqName, int repeats);
 void  updateLed(int idx);
 void  sendError(const String& msg);
 void  sendOk(int ledIdx, const String& msg);
+void  resetTcpParser();
+void  closeClient(const __FlashStringHelper* reason);
 
 // ── Response helpers ──────────────────────────────────────────────────
 
@@ -275,100 +281,155 @@ void processUdp() {
     udpActive = false;
 }
 
+// ── TCP stream processor ─────────────────────────────────────────────
+//
+// The TCP protocol accepts either complete JSON objects or one-line text
+// commands. JSON is framed by balanced braces so clients may send pretty
+// printed JSON or several objects back-to-back. Text commands are framed
+// by '\n'. The fixed buffer avoids long-lived heap churn from String growth
+// while still preserving the existing processJson/processText handlers.
+
+void resetTcpParser() {
+    recvLen    = 0;
+    recvBuf[0] = '\0';
+    braceDepth = 0;
+    inString   = false;
+    escapeNext = false;
+}
+
+void closeClient(const __FlashStringHelper* reason) {
+    if (client || lastClientActivityMs != 0 || recvLen > 0) {
+        Serial.print(F("Client closed: "));
+        Serial.println(reason);
+    }
+    client.stop();
+    resetTcpParser();
+    lastClientActivityMs = 0;
+}
+
+bool appendTcpChar(char c) {
+    if (recvLen >= MAX_RECV_BUF) {
+        resetTcpParser();
+        sendError("message too large (>" + String(MAX_RECV_BUF) + " bytes)");
+        return false;
+    }
+    recvBuf[recvLen++] = c;
+    recvBuf[recvLen]   = '\0';
+    return true;
+}
+
+void processTcpJsonBuffer() {
+    recvBuf[recvLen] = '\0';
+    String json(recvBuf);
+    resetTcpParser();
+    processJson(json);
+}
+
+void processTcpTextLine() {
+    recvBuf[recvLen] = '\0';
+    String line(recvBuf);
+    resetTcpParser();
+
+    line.trim();
+    if (line.length() > 0) {
+        processText(line);
+    }
+}
+
+void processTcp() {
+    uint32_t now = millis();
+
+    WiFiClient incoming = server.accept();
+    if (incoming) {
+        if (client && client.connected()) {
+            closeClient(F("replaced by new connection"));
+        }
+        client = incoming;
+        client.setNoDelay(true);
+        resetTcpParser();
+        lastClientActivityMs = now;
+        Serial.print(F("Client connected: "));
+        Serial.println(client.remoteIP());
+    }
+
+    if (client && !client.connected()) {
+        closeClient(F("disconnected"));
+        return;
+    }
+
+    if (!(client && client.connected())) {
+        return;
+    }
+
+    while (client.available()) {
+        lastClientActivityMs = now = millis();
+        char c = (char)client.read();
+
+        if (c == '\r') continue;
+
+        if (escapeNext) {
+            escapeNext = false;
+            if (!appendTcpChar(c)) continue;
+            yield();
+            continue;
+        }
+
+        if (c == '\\' && inString) {
+            escapeNext = true;
+            if (!appendTcpChar(c)) continue;
+            yield();
+            continue;
+        }
+
+        if (c == '"') {
+            inString = !inString;
+            if (!appendTcpChar(c)) continue;
+            yield();
+            continue;
+        }
+
+        if (!inString) {
+            if (c == '{') {
+                braceDepth++;
+                if (!appendTcpChar(c)) continue;
+            } else if (c == '}') {
+                if (braceDepth <= 0) {
+                    resetTcpParser();
+                    sendError("stray closing brace in TCP stream");
+                    continue;
+                }
+                if (!appendTcpChar(c)) continue;
+                braceDepth--;
+                if (braceDepth == 0) {
+                    processTcpJsonBuffer();
+                }
+            } else if (c == '\n' && braceDepth == 0) {
+                processTcpTextLine();
+            } else if (braceDepth > 0 || recvLen > 0 || !isspace((unsigned char)c)) {
+                if (!appendTcpChar(c)) continue;
+            }
+        } else {
+            if (!appendTcpChar(c)) continue;
+        }
+
+        yield();
+    }
+
+    if (!client.connected()) {
+        closeClient(F("disconnected"));
+    } else if (lastClientActivityMs != 0 &&
+               (uint32_t)(now - lastClientActivityMs) > TCP_CLIENT_IDLE_TIMEOUT_MS) {
+        closeClient(F("idle timeout"));
+    }
+}
+
 // ── Main loop ─────────────────────────────────────────────────────────
 void loop() {
     // ── UDP ───────────────────────────────────────────────────────────
     processUdp();
 
-    if (server.hasClient()) {
-        WiFiClient incoming = server.accept();
-        if (incoming) {
-            if (client) client.stop();
-            client      = incoming;
-            recvBuf     = "";
-            braceDepth  = 0;
-            inString    = false;
-            escapeNext  = false;
-            Serial.println("Client connected");
-        }
-    }
-
-    if (client && client.connected()) {
-        while (client.available()) {
-            char c = client.read();
-
-            // Newlines and carriage returns outside a string are whitespace;
-            // inside a string they are part of the value.  Either way we keep
-            // accumulating — the object boundary is detected by brace depth,
-            // not by newline characters.
-            if (c == '\r') continue;   // always ignore CR
-
-            // ── Buffer overflow guard ─────────────────────────────────
-            if (recvBuf.length() >= MAX_RECV_BUF) {
-                recvBuf    = "";
-                braceDepth = 0;
-                inString   = false;
-                escapeNext = false;
-                sendError("message too large (>" + String(MAX_RECV_BUF) + " bytes)");
-                continue;
-            }
-
-            // ── Track string / escape state ───────────────────────────
-            if (escapeNext) {
-                escapeNext = false;
-                recvBuf += c;
-                continue;
-            }
-            if (c == '\\' && inString) {
-                escapeNext = true;
-                recvBuf += c;
-                continue;
-            }
-            if (c == '"') {
-                inString = !inString;
-                recvBuf += c;
-                continue;
-            }
-
-            // ── Outside a string: track brace depth ───────────────────
-            if (!inString) {
-                if (c == '{') {
-                    braceDepth++;
-                    recvBuf += c;
-                } else if (c == '}') {
-                    recvBuf += c;
-                    braceDepth--;
-                    if (braceDepth == 0) {
-                        // Complete top-level JSON object received
-                        processJson(recvBuf);
-                        recvBuf    = "";
-                        inString   = false;
-                        escapeNext = false;
-                    } else if (braceDepth < 0) {
-                        // Stray closing brace — discard and reset
-                        recvBuf    = "";
-                        braceDepth = 0;
-                        inString   = false;
-                        escapeNext = false;
-                    }
-                } else if (braceDepth > 0 || c != '\n') {
-                    // Inside an object accumulate everything;
-                    // outside one, skip bare newlines/whitespace between messages.
-                    recvBuf += c;
-                } else {
-                    // c == '\n' and braceDepth == 0: could be a text-format line
-                    recvBuf.trim();
-                    if (recvBuf.length() > 0) {
-                        processText(recvBuf);
-                    }
-                    recvBuf = "";
-                }
-            } else {
-                // Inside a string — keep everything verbatim
-                recvBuf += c;
-            }
-        }
-    }
+    // ── TCP ───────────────────────────────────────────────────────────
+    processTcp();
 
     bool dirty = false;
     for (int i = 0; i < NUM_LEDS; i++) {
