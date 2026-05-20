@@ -62,13 +62,14 @@
 #include <vector>
 
 // ── User configuration ────────────────────────────────────────────────
-#define WIFI_SSID      "YOUR_SSID"
-#define WIFI_PASSWORD  "YOUR_PASSWORD"
+#define WIFI_SSID      "TRNNET-2G"
+#define WIFI_PASSWORD  "ripcord1"
+#define WIFI_HOSTNAME  "esp8266-led-controller"
 
 #define TCP_PORT       7777
 #define UDP_PORT       7777   // same port number, separate UDP socket
 #define TCP_CLIENT_IDLE_TIMEOUT_MS 120000UL
-#define NUM_LEDS       30
+#define NUM_LEDS       8
 #define DATA_PIN       D4
 #define LED_TYPE       WS2812B
 #define COLOR_ORDER    GRB
@@ -216,6 +217,7 @@ void setup() {
     FastLED.clear(true);
 
     WiFi.mode(WIFI_STA);
+    WiFi.hostname(WIFI_HOSTNAME);
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
     Serial.print("Connecting to WiFi");
     while (WiFi.status() != WL_CONNECTED) {
@@ -227,8 +229,8 @@ void setup() {
     leds[0] = CRGB::Black;
     FastLED.show();
 
-    Serial.printf("\nConnected! IP: %s  Port: %d\n",
-                  WiFi.localIP().toString().c_str(), TCP_PORT);
+    Serial.printf("\nConnected! Hostname: %s  IP: %s  Port: %d\n",
+                  WIFI_HOSTNAME, WiFi.localIP().toString().c_str(), TCP_PORT);
     server.begin();
     server.setNoDelay(true);
     udp.begin(UDP_PORT);
